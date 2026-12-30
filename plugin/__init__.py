@@ -12,10 +12,10 @@ class PDFCraftPlugin(InterfaceActionBase):
     )
     supported_platforms = ["windows", "osx", "linux"]
     author = "PDF Craft Team"
-    version = (1, 0, 0)
+    version = (1, 0, 1)
     file_types = {"pdf", "epub"}
     on_postprocess = False
-    minimum_calibre_version = (5, 0, 0)
+    minimum_calibre_version = (5, 13, 0)
     actual_plugin = "calibre_plugins.pdf_craft.ui:PDFCraftAction"
 
     def is_customizable(self):

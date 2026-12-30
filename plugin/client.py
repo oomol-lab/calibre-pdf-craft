@@ -13,7 +13,7 @@ SITE_URL = "https://pdfcraft.ai/?utm_source=calibre_plugin&utm_medium=plugin&utm
 API_KEYS_URL = "https://pdfcraft.ai/workspace/api-keys?utm_source=calibre_plugin&utm_medium=plugin&utm_campaign=calibre-pdf-craft"
 RECHARGE_URL = "https://pdfcraft.ai/recharge?utm_source=calibre_plugin&utm_medium=plugin&utm_campaign=calibre-pdf-craft"
 
-USER_AGENT = "PDFCraft-Calibre-Plugin/1.0.0"
+USER_AGENT = "PDFCraft-Calibre-Plugin/1.0.1"
 REQUEST_TIMEOUT = 30
 UPLOAD_TIMEOUT = 180
 DOWNLOAD_TIMEOUT = 180

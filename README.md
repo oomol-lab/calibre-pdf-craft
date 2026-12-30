@@ -13,8 +13,8 @@ Standard PDF-to-EPUB conversion breaks on scanned books, two-column academic pap
 - **Bilingual EPUB Output:** Export original + translated text together (`bilingual` or `bilingual-inline`) or clean replacement (`replace`).
 - **Layout-Preserving Translated PDF:** Translate complex two-column academic papers while keeping the original layout intact.
 - **Optional Footnote Refinement:** Enhanced extraction for footnote-heavy books and scholarly papers.
-- **Non-Blocking Background Processing:** Live stage and page/word progress inside Calibre, automatically adding the finished book or attaching the new format to your library.
-- **Cross-Platform:** Works on Windows, macOS, and Linux (Calibre 5.0+, Qt5 and Qt6 compatible, zero external Python dependencies).
+- **Non-Blocking Background Processing:** Live stage and page/word progress inside Calibre, automatically adding the finished book or attaching the new format to your library (preserving any existing format as `ORIGINAL_<FMT>` before replacing it).
+- **Cross-Platform:** Works on Windows, macOS, and Linux (Calibre 5.13+, Qt5 and Qt6 compatible, zero external Python dependencies).
 
 ## Installation
 
@@ -26,7 +26,7 @@ Standard PDF-to-EPUB conversion breaks on scanned books, two-column academic pap
 
 ### Option 2: Install from Release ZIP
 
-1. Download `PDFCraft-v1.0.0.zip` from the [GitHub Releases](https://github.com/oomol-lab/calibre-pdf-craft/releases/latest) page.
+1. Download `PDFCraft-v1.0.1.zip` from the [GitHub Releases](https://github.com/oomol-lab/calibre-pdf-craft/releases/latest) page.
 2. Open Calibre and go to **Preferences -> Plugins -> Load plugin from file**.
 3. Select the downloaded `.zip` file, click **Yes**, and restart Calibre.
 
