@@ -43,7 +43,7 @@ class ConfigWidget(QWidget):
         intro = QLabel(
             "<b>PDF Craft</b> converts scanned PDFs into clean reflowable EPUB with OCR and "
             "translates whole PDF/EPUB books while preserving tables, formulas, and layout.<br>"
-            "Pay-as-you-go credits (no subscription required). Create an account and API key on pdfcraft.ai."
+            "Requires a pdfcraft.ai account and API key (paid credits; pay-as-you-go top-ups available without a subscription)."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)

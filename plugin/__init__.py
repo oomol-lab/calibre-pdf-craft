@@ -7,12 +7,13 @@ from calibre.customize import InterfaceActionBase
 class PDFCraftPlugin(InterfaceActionBase):
     name = "PDF Craft"
     description = (
-        "Convert scanned PDFs into reflowable EPUB with built-in OCR and translate "
-        "PDF or EPUB books (including bilingual EPUB) using PDF Craft (https://pdfcraft.ai)."
+        "Convert scanned PDFs into reflowable EPUB with OCR and translate "
+        "PDF or EPUB books (including bilingual EPUB) using the PDF Craft API "
+        "(requires a pdfcraft.ai account, API key, and paid credits)."
     )
     supported_platforms = ["windows", "osx", "linux"]
     author = "PDF Craft Team"
-    version = (1, 0, 1)
+    version = (1, 0, 2)
     file_types = {"pdf", "epub"}
     on_postprocess = False
     minimum_calibre_version = (5, 13, 0)

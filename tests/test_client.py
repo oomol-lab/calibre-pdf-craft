@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Unit tests for the PDF Craft Calibre plugin REST client and ZIP packaging."""
 
+import http.client
 import io
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -123,15 +126,401 @@ class TestClientFlow(unittest.TestCase):
 
     def test_auth_error_message(self):
         err = client.PDFCraftApiError(401, "Unauthorized", code="UNAUTHENTICATED")
-        self.assertIn("pdfcraft.ai", err.user_message())
+        self.assertIn("https://pdfcraft.ai/workspace/api-keys", err.user_message())
+
+    def test_balance_unavailable_is_not_reported_as_insufficient_credits(self):
+        err = client.PDFCraftApiError(503, "balance is temporarily unavailable", code="BALANCE_UNAVAILABLE")
+        msg = err.user_message()
+        self.assertIn("503", msg)
+        self.assertNotIn("Insufficient", msg)
+
+    def test_balance_exhausted_error_message(self):
+        err = client.PDFCraftApiError(402, "insufficient balance", code="BALANCE_EXHAUSTED")
+        msg = err.user_message()
+        self.assertIn("Insufficient PDF Craft credits", msg)
+        self.assertIn("pdfcraft.ai/recharge/", msg)
+
+    def test_download_access_limited_refuses_partial_file(self):
+        download_called = {"n": 0}
+        task_uuid = "22222222-2222-2222-2222-222222222222"
+
+        def handler(req):
+            url = req.full_url
+            method = req.get_method()
+            if method == "POST" and url.endswith("/transforms"):
+                return FakeResponse({"uuid": task_uuid, "status": "waiting_for_upload"})
+            if method == "GET" and url.endswith("/upload-urls"):
+                return FakeResponse({"put_url": "https://storage.example.com/upload/2", "headers": {"Content-Type": "application/pdf"}})
+            if method == "PUT" and url == "https://storage.example.com/upload/2":
+                return FakeResponse(b"", content_type="application/octet-stream")
+            if method == "POST" and url.endswith("/launch"):
+                return FakeResponse({"uuid": task_uuid, "status": "running"})
+            if method == "GET" and url.endswith("/observation"):
+                return FakeResponse(
+                    {
+                        "status": "succeeded",
+                        "preview": {"cursor": ""},
+                        "download_urls": {
+                            "access": "limited",
+                            "get_url": "https://storage.example.com/download/clipped.epub",
+                            "head_url": "https://storage.example.com/head/clipped.epub",
+                        },
+                    }
+                )
+            if method == "GET" and "storage.example.com/download/" in url:
+                download_called["n"] += 1
+                return FakeResponse(b"CLIPPED", content_type="application/epub+zip")
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        c = client.PDFCraftClient("test-key", opener=FakeOpener(handler), sleep_fn=lambda _: None)
+        with self.assertRaises(client.PDFCraftApiError) as ctx:
+            c.convert_bytes(b"%PDF-1.7", input_format="pdf", output_format="epub")
+
+        self.assertEqual(download_called["n"], 0)
+        self.assertEqual(ctx.exception.code, "DOWNLOAD_ACCESS_RESTRICTED")
+        msg = ctx.exception.user_message()
+        self.assertIn(task_uuid, msg)
+        self.assertIn(f"https://pdfcraft.ai/task/{task_uuid}", msg)
+        self.assertIn("No partial file was imported", msg)
+
+    def test_download_access_blocked_without_get_url_gives_clear_error(self):
+        task_uuid = "33333333-3333-3333-3333-333333333333"
+
+        def handler(req):
+            url = req.full_url
+            method = req.get_method()
+            if method == "POST" and url.endswith("/transforms"):
+                return FakeResponse({"uuid": task_uuid, "status": "waiting_for_upload"})
+            if method == "GET" and url.endswith("/upload-urls"):
+                return FakeResponse({"put_url": "https://storage.example.com/upload/3", "headers": {"Content-Type": "application/epub+zip"}})
+            if method == "PUT" and url == "https://storage.example.com/upload/3":
+                return FakeResponse(b"", content_type="application/octet-stream")
+            if method == "POST" and url.endswith("/launch"):
+                return FakeResponse({"uuid": task_uuid, "status": "running"})
+            if method == "GET" and url.endswith("/observation"):
+                return FakeResponse({"status": "succeeded", "preview": {"cursor": ""}})
+            if method == "GET" and url.endswith("/download-urls"):
+                return FakeResponse({"access": "blocked"})
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        c = client.PDFCraftClient("test-key", opener=FakeOpener(handler), sleep_fn=lambda _: None)
+        with self.assertRaises(client.PDFCraftApiError) as ctx:
+            c.convert_bytes(b"PK\x03\x04", input_format="epub", output_format="epub", target_language="en")
+
+        self.assertEqual(ctx.exception.code, "DOWNLOAD_ACCESS_RESTRICTED")
+        self.assertIn("access: blocked", ctx.exception.user_message())
+        self.assertIn("pdfcraft.ai/recharge/", ctx.exception.user_message())
+
+    def test_download_access_complete_succeeds(self):
+        task_uuid = "44444444-4444-4444-4444-444444444444"
+
+        def handler(req):
+            url = req.full_url
+            method = req.get_method()
+            if method == "POST" and url.endswith("/transforms"):
+                return FakeResponse({"uuid": task_uuid, "status": "waiting_for_upload"})
+            if method == "GET" and url.endswith("/upload-urls"):
+                return FakeResponse({"put_url": "https://storage.example.com/upload/4", "headers": {"Content-Type": "application/pdf"}})
+            if method == "PUT" and url == "https://storage.example.com/upload/4":
+                return FakeResponse(b"", content_type="application/octet-stream")
+            if method == "POST" and url.endswith("/launch"):
+                return FakeResponse({"uuid": task_uuid, "status": "running"})
+            if method == "GET" and url.endswith("/observation"):
+                return FakeResponse(
+                    {
+                        "status": "succeeded",
+                        "preview": {"cursor": ""},
+                        "download_urls": {
+                            "access": "complete",
+                            "get_url": "https://storage.example.com/download/full.epub",
+                        },
+                    }
+                )
+            if method == "GET" and url == "https://storage.example.com/download/full.epub":
+                return FakeResponse(b"PK\x03\x04FULL_EPUB", content_type="application/epub+zip")
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        c = client.PDFCraftClient("test-key", opener=FakeOpener(handler), sleep_fn=lambda _: None)
+        got_id, data = c.convert_bytes(b"%PDF-1.7", input_format="pdf", output_format="epub")
+        self.assertEqual(got_id, task_uuid)
+        self.assertEqual(data, b"PK\x03\x04FULL_EPUB")
+
+    def test_download_access_blocked_embedded_in_observation_makes_no_extra_call(self):
+        task_uuid = "33333333-3333-3333-3333-333333333331"
+        dl_url_calls = {"n": 0}
+
+        def handler(req):
+            url = req.full_url
+            method = req.get_method()
+            if method == "POST" and url.endswith("/transforms"):
+                return FakeResponse({"uuid": task_uuid, "status": "waiting_for_upload"})
+            if method == "GET" and url.endswith("/upload-urls"):
+                return FakeResponse({"put_url": "https://storage.example.com/upload/3b", "headers": {"Content-Type": "application/epub+zip"}})
+            if method == "PUT" and url == "https://storage.example.com/upload/3b":
+                return FakeResponse(b"", content_type="application/octet-stream")
+            if method == "POST" and url.endswith("/launch"):
+                return FakeResponse({"uuid": task_uuid, "status": "running"})
+            if method == "GET" and url.endswith("/observation"):
+                return FakeResponse(
+                    {
+                        "status": "succeeded",
+                        "preview": {"cursor": ""},
+                        "download_urls": {"access": "blocked"},
+                    }
+                )
+            if method == "GET" and url.endswith("/download-urls"):
+                dl_url_calls["n"] += 1
+                return FakeResponse({"access": "blocked"})
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        c = client.PDFCraftClient("test-key", opener=FakeOpener(handler), sleep_fn=lambda _: None)
+        with self.assertRaises(client.PDFCraftApiError) as ctx:
+            c.convert_bytes(b"PK\x03\x04", input_format="epub", output_format="epub", target_language="en")
+
+        self.assertEqual(dl_url_calls["n"], 0)
+        self.assertEqual(ctx.exception.code, "DOWNLOAD_ACCESS_RESTRICTED")
+        self.assertIn(f"https://pdfcraft.ai/task/{task_uuid}", ctx.exception.user_message())
+
+    def test_failed_task_fetches_transform_detail_for_balance_exhausted(self):
+        task_uuid = "66666666-6666-6666-6666-666666666666"
+
+        def handler(req):
+            url = req.full_url
+            method = req.get_method()
+            if method == "POST" and url.endswith("/transforms"):
+                return FakeResponse({"uuid": task_uuid, "status": "waiting_for_upload"})
+            if method == "GET" and url.endswith("/upload-urls"):
+                return FakeResponse({"put_url": "https://storage.example.com/upload/6", "headers": {"Content-Type": "application/pdf"}})
+            if method == "PUT" and url == "https://storage.example.com/upload/6":
+                return FakeResponse(b"", content_type="application/octet-stream")
+            if method == "POST" and url.endswith("/launch"):
+                return FakeResponse({"uuid": task_uuid, "status": "running"})
+            if method == "GET" and url.endswith("/observation"):
+                # Real backend observation omits resource.error
+                return FakeResponse({"status": "failed", "preview": {"cursor": ""}})
+            if method == "GET" and url.endswith(f"/transforms/{task_uuid}"):
+                return FakeResponse(
+                    {
+                        "uuid": task_uuid,
+                        "status": "failed",
+                        "error": {
+                            "code": "BALANCE_EXHAUSTED",
+                            "message": "insufficient balance to process this transform",
+                        },
+                    }
+                )
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        c = client.PDFCraftClient("test-key", opener=FakeOpener(handler), sleep_fn=lambda _: None)
+        with self.assertRaises(client.PDFCraftApiError) as ctx:
+            c.convert_bytes(b"%PDF-1.7", input_format="pdf", output_format="epub")
+
+        self.assertEqual(ctx.exception.status, 402)
+        self.assertEqual(ctx.exception.code, "BALANCE_EXHAUSTED")
+        self.assertIn("Insufficient PDF Craft credits", ctx.exception.user_message())
+        self.assertIn("https://pdfcraft.ai/recharge/", ctx.exception.user_message())
+
+    def test_failed_task_fetches_transform_detail_for_encrypted_pdf(self):
+        task_uuid = "77777777-7777-7777-7777-777777777777"
+
+        def handler(req):
+            url = req.full_url
+            method = req.get_method()
+            if method == "POST" and url.endswith("/transforms"):
+                return FakeResponse({"uuid": task_uuid, "status": "waiting_for_upload"})
+            if method == "GET" and url.endswith("/upload-urls"):
+                return FakeResponse({"put_url": "https://storage.example.com/upload/7", "headers": {"Content-Type": "application/pdf"}})
+            if method == "PUT" and url == "https://storage.example.com/upload/7":
+                return FakeResponse(b"", content_type="application/octet-stream")
+            if method == "POST" and url.endswith("/launch"):
+                return FakeResponse({"uuid": task_uuid, "status": "running"})
+            if method == "GET" and url.endswith("/observation"):
+                return FakeResponse({"status": "failed", "preview": {"cursor": ""}})
+            if method == "GET" and url.endswith(f"/transforms/{task_uuid}"):
+                return FakeResponse(
+                    {
+                        "uuid": task_uuid,
+                        "status": "failed",
+                        "error": {"code": "ENCRYPTED_SOURCE_FILE", "message": "encrypted pdf"},
+                    }
+                )
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        c = client.PDFCraftClient("test-key", opener=FakeOpener(handler), sleep_fn=lambda _: None)
+        with self.assertRaises(client.PDFCraftApiError) as ctx:
+            c.convert_bytes(b"%PDF-1.7", input_format="pdf", output_format="epub")
+
+        self.assertEqual(ctx.exception.status, 422)
+        self.assertEqual(ctx.exception.code, "ENCRYPTED_SOURCE_FILE")
+        self.assertIn("password-protected", ctx.exception.user_message())
+
+    def test_download_retries_on_transient_error_and_refreshes_url(self):
+        task_uuid = "88888888-8888-8888-8888-888888888888"
+        dl_attempts = {"n": 0}
+        refresh_calls = {"n": 0}
+
+        def handler(req):
+            url = req.full_url
+            method = req.get_method()
+            if method == "POST" and url.endswith("/transforms"):
+                return FakeResponse({"uuid": task_uuid, "status": "waiting_for_upload"})
+            if method == "GET" and url.endswith("/upload-urls"):
+                return FakeResponse({"put_url": "https://storage.example.com/upload/8", "headers": {"Content-Type": "application/pdf"}})
+            if method == "PUT" and url == "https://storage.example.com/upload/8":
+                return FakeResponse(b"", content_type="application/octet-stream")
+            if method == "POST" and url.endswith("/launch"):
+                return FakeResponse({"uuid": task_uuid, "status": "running"})
+            if method == "GET" and url.endswith("/observation"):
+                return FakeResponse(
+                    {
+                        "status": "succeeded",
+                        "preview": {"cursor": ""},
+                        "download_urls": {
+                            "access": "complete",
+                            "get_url": "https://storage.example.com/download/old-sig.epub",
+                        },
+                    }
+                )
+            if method == "GET" and url == "https://storage.example.com/download/old-sig.epub":
+                dl_attempts["n"] += 1
+                raise HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b"<Error><Code>AccessDenied</Code></Error>"))
+            if method == "GET" and url.endswith("/download-urls"):
+                refresh_calls["n"] += 1
+                return FakeResponse(
+                    {
+                        "access": "complete",
+                        "get_url": "https://storage.example.com/download/fresh-sig.epub",
+                    }
+                )
+            if method == "GET" and url == "https://storage.example.com/download/fresh-sig.epub":
+                dl_attempts["n"] += 1
+                return FakeResponse(b"PK\x03\x04FRESH_EPUB", content_type="application/epub+zip")
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        c = client.PDFCraftClient("test-key", opener=FakeOpener(handler), sleep_fn=lambda _: None)
+        got_id, data = c.convert_bytes(b"%PDF-1.7", input_format="pdf", output_format="epub")
+        self.assertEqual(got_id, task_uuid)
+        self.assertEqual(data, b"PK\x03\x04FRESH_EPUB")
+        self.assertEqual(dl_attempts["n"], 2)
+        self.assertEqual(refresh_calls["n"], 1)
+
+    def test_download_failure_after_retries_includes_task_url_without_rerun(self):
+        task_uuid = "99999999-9999-9999-9999-999999999999"
+
+        def handler(req):
+            url = req.full_url
+            method = req.get_method()
+            if method == "POST" and url.endswith("/transforms"):
+                return FakeResponse({"uuid": task_uuid, "status": "waiting_for_upload"})
+            if method == "GET" and url.endswith("/upload-urls"):
+                return FakeResponse({"put_url": "https://storage.example.com/upload/9", "headers": {"Content-Type": "application/pdf"}})
+            if method == "PUT" and url == "https://storage.example.com/upload/9":
+                return FakeResponse(b"", content_type="application/octet-stream")
+            if method == "POST" and url.endswith("/launch"):
+                return FakeResponse({"uuid": task_uuid, "status": "running"})
+            if method == "GET" and url.endswith("/observation"):
+                return FakeResponse(
+                    {
+                        "status": "succeeded",
+                        "preview": {"cursor": ""},
+                        "download_urls": {
+                            "access": "complete",
+                            "get_url": "https://storage.example.com/download/down.epub",
+                        },
+                    }
+                )
+            if method == "GET" and url.endswith("/download-urls"):
+                return FakeResponse(
+                    {
+                        "access": "complete",
+                        "get_url": "https://storage.example.com/download/down.epub",
+                    }
+                )
+            if method == "GET" and url == "https://storage.example.com/download/down.epub":
+                raise URLError("temporary network drop")
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        c = client.PDFCraftClient("test-key", opener=FakeOpener(handler), sleep_fn=lambda _: None)
+        with self.assertRaises(client.PDFCraftApiError) as ctx:
+            c.convert_bytes(b"%PDF-1.7", input_format="pdf", output_format="epub")
+
+        self.assertEqual(ctx.exception.code, "DOWNLOAD_FAILED")
+        msg = ctx.exception.user_message()
+        self.assertIn(f"https://pdfcraft.ai/task/{task_uuid}", msg)
+        self.assertIn("instead of running the conversion again", msg)
+
+    def test_download_retries_on_incomplete_read(self):
+        task_uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        dl_calls = {"n": 0}
+
+        def handler(req):
+            url = req.full_url
+            method = req.get_method()
+            if method == "GET" and url.endswith("/download-urls"):
+                return FakeResponse(
+                    {
+                        "access": "complete",
+                        "get_url": "https://storage.example.com/download/body.epub",
+                    }
+                )
+            if method == "GET" and url == "https://storage.example.com/download/body.epub":
+                dl_calls["n"] += 1
+                if dl_calls["n"] == 1:
+                    raise http.client.IncompleteRead(b"partial")
+                return FakeResponse(b"PK\x03\x04COMPLETE", content_type="application/epub+zip")
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        c = client.PDFCraftClient("test-key", opener=FakeOpener(handler), sleep_fn=lambda _: None)
+        data = c._download_completed_artifact(
+            task_uuid,
+            {"access": "complete", "get_url": "https://storage.example.com/download/body.epub"},
+            check_cancel=lambda: None,
+        )
+        self.assertEqual(data, b"PK\x03\x04COMPLETE")
+        self.assertEqual(dl_calls["n"], 2)
+
+    def test_download_failure_on_503_balance_unavailable_has_clean_phrasing(self):
+        task_uuid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+
+        def handler(req):
+            raise HTTPError(
+                req.full_url,
+                503,
+                "Service Unavailable",
+                {},
+                io.BytesIO(b'{"error":{"code":"BALANCE_UNAVAILABLE","message":"balance is temporarily unavailable"}}'),
+            )
+
+        c = client.PDFCraftClient("test-key", opener=FakeOpener(handler), sleep_fn=lambda _: None)
+        with self.assertRaises(client.PDFCraftApiError) as ctx:
+            c._download_completed_artifact(task_uuid, None, check_cancel=lambda: None)
+
+        msg = ctx.exception.user_message()
+        self.assertEqual(ctx.exception.code, "DOWNLOAD_FAILED")
+        self.assertIn("HTTP 503: balance is temporarily unavailable", msg)
+        self.assertNotIn("try again", msg)
+        self.assertIn(f"https://pdfcraft.ai/task/{task_uuid}", msg)
+
+    def test_download_access_unexpected_status_rejected(self):
+        c = client.PDFCraftClient("test-key", opener=FakeOpener(lambda _: None), sleep_fn=lambda _: None)
+        with self.assertRaises(client.PDFCraftApiError) as ctx:
+            c._resolve_complete_download_url("55555555-5555-5555-5555-555555555555", {"access": "unknown"})
+        self.assertEqual(ctx.exception.code, "UNEXPECTED_DOWNLOAD_ACCESS")
+
+    def test_public_urls_and_readme_have_no_tracking_queries(self):
+        for url in (client.SITE_URL, client.API_KEYS_URL, client.RECHARGE_URL):
+            self.assertEqual(urlparse(url).query, "")
+        readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("utm_", readme_text)
 
     def test_plugin_zip_layout(self):
         sys.path.insert(0, str(ROOT / "scripts"))
         import build_zip  # noqa: E402
 
-        zip_path = build_zip.build()
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            names = set(zf.namelist())
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            zip_path = build_zip.build(dist_dir=tmp_dir)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                names = set(zf.namelist())
         self.assertIn("__init__.py", names)
         self.assertIn("client.py", names)
         self.assertIn("config.py", names)
