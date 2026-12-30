@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Calibre GUI InterfaceAction and conversion dialog for PDF Craft."""
 
+import html
 import os
+import re
 import tempfile
 
 from calibre.ebooks.metadata.book.base import Metadata
@@ -43,6 +45,15 @@ from calibre_plugins.pdf_craft.client import (
 )
 from calibre_plugins.pdf_craft.config import prefs
 from calibre_plugins.pdf_craft.library_import import attach_format_with_backup
+
+_PDFCRAFT_URL_RE = re.compile(r"https://pdfcraft\.ai(?:/[A-Za-z0-9_./%-]*[A-Za-z0-9_/%-])?")
+
+
+def _format_dialog_html(text):
+    """Escape plain text for Qt rich-text labels and turn pdfcraft.ai URLs into clickable links."""
+    escaped = html.escape(text, quote=True)
+    linked = _PDFCRAFT_URL_RE.sub(lambda m: f'<a href="{m.group(0)}">{m.group(0)}</a>', escaped)
+    return "<span>" + linked.replace("\n", "<br>") + "</span>"
 
 
 class ConversionWorker(QThread):
@@ -142,7 +153,7 @@ class ConvertDialog(QDialog):
         layout = QVBoxLayout(self)
 
         # Summary of selected books
-        summary_lines = [f"{j['title']} ({j['input_format'].upper()})" for j in jobs[:5]]
+        summary_lines = [f"{html.escape(j['title'])} ({j['input_format'].upper()})" for j in jobs[:5]]
         if len(jobs) > 5:
             summary_lines.append(f"... and {len(jobs) - 5} more book(s)")
         summary_label = QLabel(
@@ -305,7 +316,8 @@ class ConvertDialog(QDialog):
             error_dialog(
                 self,
                 "API Key Needed",
-                "Please paste your PDF Craft API key first. Click 'Get API Key' to create a free account on pdfcraft.ai.",
+                "Please paste your PDF Craft API key first. Click 'Get API Key' to sign in at pdfcraft.ai "
+                "(paid credits; pay-as-you-go top-ups available without a subscription).",
                 show=True,
             )
             return
@@ -422,15 +434,39 @@ class ConvertDialog(QDialog):
 
         if all_errors and imported_count == 0:
             self.status_label.setText("Conversion failed.")
-            error_dialog(self, "PDF Craft Conversion Failed", "\n\n".join(all_errors), show=True)
+            if len(all_errors) == 1:
+                error_dialog(
+                    self,
+                    "PDF Craft Conversion Failed",
+                    _format_dialog_html(all_errors[0]),
+                    show=True,
+                )
+            else:
+                error_dialog(
+                    self,
+                    "PDF Craft Conversion Failed",
+                    f"{len(all_errors)} book(s) failed to convert or import. Click 'Show details' to view each error.",
+                    det_msg="\n\n".join(all_errors),
+                    show=True,
+                )
         elif all_errors:
             self.status_label.setText(f"Completed {imported_count} book(s) with {len(all_errors)} error(s).")
-            info_dialog(
-                self,
-                "PDF Craft Finished with Errors",
-                f"Converted {imported_count} book(s).{backup_note}\n\nErrors:\n" + "\n".join(all_errors),
-                show=True,
-            )
+            if len(all_errors) == 1:
+                info_dialog(
+                    self,
+                    "PDF Craft Finished with Errors",
+                    _format_dialog_html(f"Converted {imported_count} book(s).{backup_note}\n\nError:\n{all_errors[0]}"),
+                    show=True,
+                )
+            else:
+                info_dialog(
+                    self,
+                    "PDF Craft Finished with Errors",
+                    f"Converted {imported_count} book(s) with {len(all_errors)} error(s).{backup_note}\n\n"
+                    "Click 'Show details' to view each error.",
+                    det_msg="\n\n".join(all_errors),
+                    show=True,
+                )
         else:
             self.progress_bar.setValue(100)
             self.status_label.setText(f"Successfully converted {imported_count} book(s) and imported to Calibre.")
@@ -444,9 +480,22 @@ class ConvertDialog(QDialog):
     def _on_close(self):
         if self.worker is not None and self.worker.isRunning():
             self.worker.cancel()
-            self.status_label.setText("Cancelling...")
+            self.status_label.setText("Cancelling... waiting for current request to stop.")
             return
         self.accept()
+
+    def reject(self):
+        if self.worker is not None and self.worker.isRunning():
+            self._on_close()
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self.worker is not None and self.worker.isRunning():
+            self._on_close()
+            event.ignore()
+            return
+        super().closeEvent(event)
 
 
 class PDFCraftAction(InterfaceAction):

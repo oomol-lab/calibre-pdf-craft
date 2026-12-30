@@ -9,7 +9,7 @@ class PDFCraftPlugin(InterfaceActionBase):
     description = (
         "Convert scanned PDFs into reflowable EPUB with OCR and translate "
         "PDF or EPUB books (including bilingual EPUB) using the PDF Craft API "
-        "(requires a pdfcraft.ai account and API key)."
+        "(requires a pdfcraft.ai account, API key, and paid credits)."
     )
     supported_platforms = ["windows", "osx", "linux"]
     author = "PDF Craft Team"

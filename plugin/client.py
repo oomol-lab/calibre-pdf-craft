@@ -17,10 +17,15 @@ USER_AGENT = "PDFCraft-Calibre-Plugin/1.0.2"
 REQUEST_TIMEOUT = 30
 UPLOAD_TIMEOUT = 180
 DOWNLOAD_TIMEOUT = 180
+DOWNLOAD_MAX_ATTEMPTS = 3
 POLL_INITIAL = 2.0
 POLL_MAX = 15.0
 MAX_JSON_BYTES = 10 * 1024 * 1024
 RETRYABLE_STATUS = {429, 502, 503, 504}
+
+
+def task_web_url(task_id):
+    return f"https://pdfcraft.ai/task/{quote(task_id, safe='')}"
 
 TARGET_LANGUAGES = [
     ("en", "English"),
@@ -83,7 +88,7 @@ class PDFCraftApiError(Exception):
                 "Authentication failed (HTTP 401). Please check your PDF Craft API key in "
                 "Preferences -> Plugins -> PDF Craft, or generate one at pdfcraft.ai/workspace/api-keys."
             )
-        if code_upper == "DOWNLOAD_ACCESS_RESTRICTED":
+        if code_upper in ("DOWNLOAD_ACCESS_RESTRICTED", "DOWNLOAD_FAILED"):
             return str(self)
         if code_upper == "BALANCE_UNAVAILABLE":
             return (
@@ -93,7 +98,17 @@ class PDFCraftApiError(Exception):
         if self.status == 402 or code_upper == "BALANCE_EXHAUSTED":
             return (
                 "Insufficient PDF Craft credits to run this conversion. "
-                "Please top up credits at pdfcraft.ai/recharge/ (pay-as-you-go available without a subscription)."
+                f"Please top up credits at {RECHARGE_URL} (pay-as-you-go available without a subscription)."
+            )
+        if code_upper == "ENCRYPTED_SOURCE_FILE":
+            return (
+                "This file is encrypted or password-protected and cannot be processed by PDF Craft. "
+                "Please remove the password/encryption and try again."
+            )
+        if code_upper == "INVALID_SOURCE_FILE":
+            return (
+                "PDF Craft could not read this source file (it may be damaged or in an unsupported variant). "
+                "Try re-exporting or repairing the file and running the conversion again."
             )
         if code_upper == "TRANSFORM_CONCURRENCY_LIMIT":
             return (
@@ -284,6 +299,10 @@ class PDFCraftClient:
             method="POST",
         )
 
+    def get_transform(self, task_id):
+        safe_id = quote(task_id, safe="")
+        return self._request(f"{self.api_base}/transforms/{safe_id}", auth=True, method="GET")
+
     def observe_transform(self, task_id):
         safe_id = quote(task_id, safe="")
         return self._request(f"{self.api_base}/transforms/{safe_id}/observation", auth=True, method="GET")
@@ -305,44 +324,129 @@ class PDFCraftClient:
         Calibre library, and surface a clear credit-top-up message for both
         ``limited`` and ``blocked`` download responses.
         """
-        if not isinstance(dl_urls, dict) or ("access" not in dl_urls and not dl_urls.get("get_url")):
-            dl_urls = self.get_download_urls(task_id)
+        fetched = False
+        for _ in range(2):
+            if not isinstance(dl_urls, dict) or ("access" not in dl_urls and not dl_urls.get("get_url")):
+                if fetched:
+                    break
+                dl_urls = self.get_download_urls(task_id)
+                fetched = True
 
-        access = dl_urls.get("access") if isinstance(dl_urls, dict) else None
-        if access in ("limited", "blocked"):
-            task_url = f"https://pdfcraft.ai/task/{quote(task_id, safe='')}"
-            raise PDFCraftApiError(
-                402,
-                (
-                    f"Conversion finished on PDF Craft (task {task_id}), but full download is restricted "
-                    f"(access: {access}) due to credit balance or free-trial length limits. "
-                    "No partial file was imported into Calibre. Top up credits at pdfcraft.ai/recharge/ "
-                    f"and download the finished file from {task_url} without re-running the conversion."
-                ),
-                code="DOWNLOAD_ACCESS_RESTRICTED",
-            )
-        if access is not None and access != "complete":
-            raise PDFCraftApiError(
-                502,
-                f"Unexpected download access status ({access!r}) for task {task_id}.",
-                code="UNEXPECTED_DOWNLOAD_ACCESS",
-            )
-
-        get_url = dl_urls.get("get_url") if isinstance(dl_urls, dict) else None
-        if not get_url:
-            dl_urls = self.get_download_urls(task_id)
             access = dl_urls.get("access") if isinstance(dl_urls, dict) else None
             if access in ("limited", "blocked"):
-                return self._resolve_complete_download_url(task_id, dl_urls)
+                task_url = task_web_url(task_id)
+                raise PDFCraftApiError(
+                    402,
+                    (
+                        f"Conversion finished on PDF Craft (task {task_id}), but full download is restricted "
+                        f"(access: {access}) due to credit balance or free-trial length limits. "
+                        f"No partial file was imported into Calibre. Top up credits at {RECHARGE_URL} "
+                        f"and download the finished file from {task_url} without re-running the conversion."
+                    ),
+                    code="DOWNLOAD_ACCESS_RESTRICTED",
+                )
             if access is not None and access != "complete":
                 raise PDFCraftApiError(
                     502,
                     f"Unexpected download access status ({access!r}) for task {task_id}.",
                     code="UNEXPECTED_DOWNLOAD_ACCESS",
                 )
-            get_url = dl_urls.get("get_url") if isinstance(dl_urls, dict) else None
 
-        return validate_https_url(get_url)
+            get_url = dl_urls.get("get_url") if isinstance(dl_urls, dict) else None
+            if get_url:
+                return validate_https_url(get_url)
+            if fetched:
+                break
+            dl_urls = self.get_download_urls(task_id)
+            fetched = True
+
+        return validate_https_url(None)
+
+    def _download_completed_artifact(self, task_id, initial_dl_urls, *, check_cancel, max_attempts=DOWNLOAD_MAX_ATTEMPTS):
+        """Download a succeeded transform artifact with retries and non-destructive recovery guidance."""
+        dl_urls = initial_dl_urls
+        delay = POLL_INITIAL
+        last_err = None
+
+        for attempt in range(1, max(1, max_attempts) + 1):
+            check_cancel()
+            try:
+                get_url = self._resolve_complete_download_url(task_id, dl_urls)
+                try:
+                    return self.download_result(get_url)
+                except PDFCraftApiError as dl_err:
+                    if dl_err.status == 403:
+                        last_err = dl_err
+                        if attempt >= max_attempts:
+                            break
+                        dl_urls = None
+                        check_cancel()
+                        self._sleep(delay)
+                        delay = min(POLL_MAX, delay * 1.5)
+                        continue
+                    raise
+            except PDFCraftApiError as err:
+                code_upper = (err.code or "").upper()
+                retryable = err.status in RETRYABLE_STATUS and code_upper != "UNEXPECTED_DOWNLOAD_ACCESS"
+                if not retryable:
+                    raise
+                last_err = err
+                if attempt >= max_attempts:
+                    break
+                wait_s = _parse_retry_after(err.retry_after, delay)
+                dl_urls = None  # Refresh signed URL on next attempt
+                check_cancel()
+                self._sleep(wait_s)
+                delay = min(POLL_MAX, delay * 1.5)
+            except (URLError, TimeoutError) as err:
+                last_err = err
+                if attempt >= max_attempts:
+                    break
+                dl_urls = None
+                check_cancel()
+                self._sleep(delay)
+                delay = min(POLL_MAX, delay * 1.5)
+
+        task_url = task_web_url(task_id)
+        detail = last_err.user_message() if isinstance(last_err, PDFCraftApiError) else str(last_err)
+        status = last_err.status if isinstance(last_err, PDFCraftApiError) else 502
+        raise PDFCraftApiError(
+            status,
+            (
+                f"Conversion finished on PDF Craft (task {task_id}), but downloading the result failed "
+                f"({detail}). Your credits were already applied to this completed task; please download "
+                f"it from {task_url} instead of running the conversion again."
+            ),
+            code="DOWNLOAD_FAILED",
+        )
+
+    def _raise_terminal_task_error(self, task_id, status, obs):
+        """Fetch full transform details on terminal failure since observation omits resource.error."""
+        err_info = None
+        try:
+            resource = self.get_transform(task_id)
+            if isinstance(resource, dict) and isinstance(resource.get("error"), dict):
+                err_info = resource["error"]
+        except (PDFCraftApiError, URLError, ValueError):
+            pass
+
+        if err_info is None and isinstance(obs.get("error"), dict):
+            err_info = obs["error"]
+
+        err_code = err_info.get("code") if isinstance(err_info, dict) and isinstance(err_info.get("code"), str) else status.upper()
+        err_msg = err_info.get("message") if isinstance(err_info, dict) and isinstance(err_info.get("message"), str) else None
+        code_upper = err_code.upper()
+        if code_upper == "BALANCE_EXHAUSTED":
+            http_status = 402
+        elif code_upper in ("ENCRYPTED_SOURCE_FILE", "INVALID_SOURCE_FILE"):
+            http_status = 422
+        else:
+            http_status = 500
+        raise PDFCraftApiError(
+            http_status,
+            err_msg or f"Task {task_id} ended with status '{status}'. Check {task_web_url(task_id)} for details.",
+            code=err_code,
+        )
 
     def convert_bytes(
         self,
@@ -402,7 +506,7 @@ class PDFCraftClient:
             if time.monotonic() >= deadline:
                 raise TimeoutError(
                     f"Conversion timed out while task {task_id} is still running. "
-                    "You can view or download it later in your PDF Craft workspace."
+                    f"You can check progress or download it later at {task_web_url(task_id)} without re-running."
                 )
 
             try:
@@ -422,20 +526,16 @@ class PDFCraftClient:
             status = obs.get("status")
             if status == "succeeded":
                 report(94, "Downloading converted file...")
-                get_url = self._resolve_complete_download_url(task_id, obs.get("download_urls"))
-                data = self.download_result(get_url)
+                data = self._download_completed_artifact(
+                    task_id,
+                    obs.get("download_urls"),
+                    check_cancel=check_cancel,
+                )
                 report(100, "Done")
                 return task_id, data
 
             if status in ("failed", "cancelled"):
-                obs_err = obs.get("error") if isinstance(obs.get("error"), dict) else {}
-                err_code = obs_err.get("code") if isinstance(obs_err.get("code"), str) else status.upper()
-                err_msg = obs_err.get("message") if isinstance(obs_err.get("message"), str) else None
-                raise PDFCraftApiError(
-                    402 if err_code == "BALANCE_EXHAUSTED" else 500,
-                    err_msg or f"Task {task_id} ended with status '{status}'. Check your PDF Craft workspace for details.",
-                    code=err_code,
-                )
+                self._raise_terminal_task_error(task_id, status, obs)
 
             # Compute friendly progress from observation
             prog = obs.get("progress") or {}

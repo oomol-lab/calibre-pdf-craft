@@ -18,10 +18,11 @@ def read_version():
     return ".".join(m.groups())
 
 
-def build():
+def build(dist_dir=None):
     version = read_version()
-    DIST_DIR.mkdir(parents=True, exist_ok=True)
-    out_zip = DIST_DIR / f"PDFCraft-v{version}.zip"
+    target_dir = Path(dist_dir) if dist_dir is not None else DIST_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    out_zip = target_dir / f"PDFCraft-v{version}.zip"
     if out_zip.exists():
         out_zip.unlink()
 
