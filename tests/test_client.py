@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for the PDF Craft Calibre plugin REST client and ZIP packaging."""
 
+import http.client
 import io
 import json
 from pathlib import Path
@@ -125,7 +126,7 @@ class TestClientFlow(unittest.TestCase):
 
     def test_auth_error_message(self):
         err = client.PDFCraftApiError(401, "Unauthorized", code="UNAUTHENTICATED")
-        self.assertIn("pdfcraft.ai", err.user_message())
+        self.assertIn("https://pdfcraft.ai/workspace/api-keys", err.user_message())
 
     def test_balance_unavailable_is_not_reported_as_insufficient_credits(self):
         err = client.PDFCraftApiError(503, "balance is temporarily unavailable", code="BALANCE_UNAVAILABLE")
@@ -447,6 +448,58 @@ class TestClientFlow(unittest.TestCase):
         msg = ctx.exception.user_message()
         self.assertIn(f"https://pdfcraft.ai/task/{task_uuid}", msg)
         self.assertIn("instead of running the conversion again", msg)
+
+    def test_download_retries_on_incomplete_read(self):
+        task_uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        dl_calls = {"n": 0}
+
+        def handler(req):
+            url = req.full_url
+            method = req.get_method()
+            if method == "GET" and url.endswith("/download-urls"):
+                return FakeResponse(
+                    {
+                        "access": "complete",
+                        "get_url": "https://storage.example.com/download/body.epub",
+                    }
+                )
+            if method == "GET" and url == "https://storage.example.com/download/body.epub":
+                dl_calls["n"] += 1
+                if dl_calls["n"] == 1:
+                    raise http.client.IncompleteRead(b"partial")
+                return FakeResponse(b"PK\x03\x04COMPLETE", content_type="application/epub+zip")
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        c = client.PDFCraftClient("test-key", opener=FakeOpener(handler), sleep_fn=lambda _: None)
+        data = c._download_completed_artifact(
+            task_uuid,
+            {"access": "complete", "get_url": "https://storage.example.com/download/body.epub"},
+            check_cancel=lambda: None,
+        )
+        self.assertEqual(data, b"PK\x03\x04COMPLETE")
+        self.assertEqual(dl_calls["n"], 2)
+
+    def test_download_failure_on_503_balance_unavailable_has_clean_phrasing(self):
+        task_uuid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+
+        def handler(req):
+            raise HTTPError(
+                req.full_url,
+                503,
+                "Service Unavailable",
+                {},
+                io.BytesIO(b'{"error":{"code":"BALANCE_UNAVAILABLE","message":"balance is temporarily unavailable"}}'),
+            )
+
+        c = client.PDFCraftClient("test-key", opener=FakeOpener(handler), sleep_fn=lambda _: None)
+        with self.assertRaises(client.PDFCraftApiError) as ctx:
+            c._download_completed_artifact(task_uuid, None, check_cancel=lambda: None)
+
+        msg = ctx.exception.user_message()
+        self.assertEqual(ctx.exception.code, "DOWNLOAD_FAILED")
+        self.assertIn("HTTP 503: balance is temporarily unavailable", msg)
+        self.assertNotIn("try again", msg)
+        self.assertIn(f"https://pdfcraft.ai/task/{task_uuid}", msg)
 
     def test_download_access_unexpected_status_rejected(self):
         c = client.PDFCraftClient("test-key", opener=FakeOpener(lambda _: None), sleep_fn=lambda _: None)

@@ -2,6 +2,7 @@
 """Pure stdlib REST client for the PDF Craft Transform API (https://api.pdfcraft.ai/v1/pcc-api)."""
 
 from email.utils import parsedate_to_datetime
+import http.client
 import json
 import time
 from urllib.error import HTTPError, URLError
@@ -86,7 +87,7 @@ class PDFCraftApiError(Exception):
         if self.status == 401:
             return (
                 "Authentication failed (HTTP 401). Please check your PDF Craft API key in "
-                "Preferences -> Plugins -> PDF Craft, or generate one at pdfcraft.ai/workspace/api-keys."
+                f"Preferences -> Plugins -> PDF Craft, or generate one at {API_KEYS_URL}."
             )
         if code_upper in ("DOWNLOAD_ACCESS_RESTRICTED", "DOWNLOAD_FAILED"):
             return str(self)
@@ -398,7 +399,7 @@ class PDFCraftClient:
                 check_cancel()
                 self._sleep(wait_s)
                 delay = min(POLL_MAX, delay * 1.5)
-            except (URLError, TimeoutError) as err:
+            except (URLError, OSError, http.client.HTTPException) as err:
                 last_err = err
                 if attempt >= max_attempts:
                     break
@@ -408,8 +409,13 @@ class PDFCraftClient:
                 delay = min(POLL_MAX, delay * 1.5)
 
         task_url = task_web_url(task_id)
-        detail = last_err.user_message() if isinstance(last_err, PDFCraftApiError) else str(last_err)
-        status = last_err.status if isinstance(last_err, PDFCraftApiError) else 502
+        if isinstance(last_err, PDFCraftApiError):
+            msg_text = str(last_err)
+            detail = msg_text if msg_text.startswith(f"HTTP {last_err.status}") else f"HTTP {last_err.status}: {msg_text}"
+            status = last_err.status
+        else:
+            detail = str(last_err)
+            status = 502
         raise PDFCraftApiError(
             status,
             (
