@@ -156,8 +156,8 @@ class ConvertDialog(QDialog):
         self.key_box = QGroupBox("PDF Craft API Key Required", self)
         key_layout = QVBoxLayout(self.key_box)
         key_hint = QLabel(
-            "Sign in or create a free account at <b>pdfcraft.ai</b> to get an API key "
-            "(pay-as-you-go credits, no subscription required).",
+            "Sign in at <b>pdfcraft.ai</b> to generate an API key "
+            "(paid credits; pay-as-you-go top-ups available without a subscription).",
             self,
         )
         key_hint.setWordWrap(True)

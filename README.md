@@ -1,6 +1,6 @@
 # PDF Craft — Calibre Plugin
 
-Convert scanned PDFs into clean, reflowable EPUBs with built-in OCR and translate whole PDF or EPUB books (including bilingual side-by-side EPUBs) directly inside [Calibre](https://calibre-ebook.com/), powered by [PDF Craft](https://pdfcraft.ai/?utm_source=calibre_plugin&utm_medium=github&utm_campaign=calibre-pdf-craft).
+Convert scanned PDFs into clean, reflowable EPUBs with built-in OCR and translate whole PDF or EPUB books (including bilingual side-by-side EPUBs) directly inside [Calibre](https://calibre-ebook.com/), powered by [PDF Craft](https://pdfcraft.ai/).
 
 ## What It Solves
 
@@ -26,13 +26,13 @@ Standard PDF-to-EPUB conversion breaks on scanned books, two-column academic pap
 
 ### Option 2: Install from Release ZIP
 
-1. Download `PDFCraft-v1.0.1.zip` from the [GitHub Releases](https://github.com/oomol-lab/calibre-pdf-craft/releases/latest) page.
+1. Download `PDFCraft-v1.0.2.zip` from the [GitHub Releases](https://github.com/oomol-lab/calibre-pdf-craft/releases/latest) page.
 2. Open Calibre and go to **Preferences -> Plugins -> Load plugin from file**.
 3. Select the downloaded `.zip` file, click **Yes**, and restart Calibre.
 
 ## Setup (1 Minute)
 
-1. Create a free account and generate an API key at [pdfcraft.ai/workspace/api-keys](https://pdfcraft.ai/workspace/api-keys?utm_source=calibre_plugin&utm_medium=github&utm_campaign=calibre-pdf-craft) (pay-as-you-go credits, no forced subscription).
+1. Sign in at [pdfcraft.ai/workspace/api-keys](https://pdfcraft.ai/workspace/api-keys) and generate an API key (requires a pdfcraft.ai account; paid credits with pay-as-you-go top-ups available without a subscription).
 2. In Calibre, click the **PDF Craft** toolbar icon -> **Configure API Key & Defaults** (or paste your key directly in the conversion dialog).
 3. Select any PDF or EPUB book in your Calibre library, click **PDF Craft**, choose your output format and language, and click **Start Conversion**.
 
