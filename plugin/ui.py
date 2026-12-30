@@ -42,13 +42,14 @@ from calibre_plugins.pdf_craft.client import (
     TARGET_LANGUAGES,
 )
 from calibre_plugins.pdf_craft.config import prefs
+from calibre_plugins.pdf_craft.library_import import attach_format_with_backup
 
 
 class ConversionWorker(QThread):
     """Background worker that converts selected Calibre books via PDF Craft REST API."""
 
     progress_changed = pyqtSignal(int, str)
-    book_finished = pyqtSignal(int, str, str, str)  # book_id, temp_path, ext, task_id
+    book_finished = pyqtSignal(int, str, str, str, str)  # book_id, temp_path, ext, task_id, target_lang
     all_done = pyqtSignal(int, list)  # success_count, error_messages
 
     def __init__(self, api_key, jobs, options, parent=None):
@@ -108,7 +109,7 @@ class ConversionWorker(QThread):
                     out_fh.write(result_bytes)
 
                 success_count += 1
-                self.book_finished.emit(book_id, tmp_path, ext, task_id)
+                self.book_finished.emit(book_id, tmp_path, ext, task_id, target_lang or "")
             except CancelledError:
                 errors.append(f"{title}: Cancelled")
                 break
@@ -128,6 +129,10 @@ class ConvertDialog(QDialog):
         self.gui = gui
         self.jobs = jobs
         self.worker = None
+        self._active_options = None
+        self._imported_count = 0
+        self._import_errors = []
+        self._backed_up_formats = []
         self.setWindowTitle("PDF Craft — OCR & Book Translator")
         self.setMinimumWidth(520)
 
@@ -215,7 +220,7 @@ class ConvertDialog(QDialog):
 
         self.import_combo = QComboBox(self)
         self.import_combo.addItem("Add output as a new book in Calibre", "new_book")
-        self.import_combo.addItem("Attach output format to the selected book", "attach")
+        self.import_combo.addItem("Attach output format to the selected book (backs up existing)", "attach")
         self.import_combo.setCurrentIndex(0 if prefs["import_as_new_book"] else 1)
         form.addRow("Library Import:", self.import_combo)
 
@@ -257,8 +262,24 @@ class ConvertDialog(QDialog):
         self.translate_cb.toggled.connect(self._sync_controls)
         self._sync_controls()
 
+    def _set_options_enabled(self, enabled):
+        for widget in (
+            self.inline_key_edit,
+            self.output_combo,
+            self.translate_cb,
+            self.lang_combo,
+            self.mode_combo,
+            self.refine_cb,
+            self.prompt_edit,
+            self.import_combo,
+        ):
+            widget.setEnabled(enabled)
+        if enabled:
+            self._sync_controls()
+
     def _sync_controls(self):
         out_fmt = self.output_combo.currentData()
+        has_pdf = any(j["input_format"] == "pdf" for j in self.jobs)
         if out_fmt == "pdf":
             self.translate_cb.setChecked(True)
             self.translate_cb.setEnabled(False)
@@ -267,9 +288,7 @@ class ConvertDialog(QDialog):
             if ridx >= 0:
                 self.mode_combo.setCurrentIndex(ridx)
         else:
-            has_pdf = any(j["input_format"] == "pdf" for j in self.jobs)
-            if has_pdf:
-                self.translate_cb.setEnabled(True)
+            self.translate_cb.setEnabled(has_pdf)
             translating = self.translate_cb.isChecked()
             self.mode_combo.setEnabled(translating)
 
@@ -304,6 +323,11 @@ class ConvertDialog(QDialog):
             "import_mode": self.import_combo.currentData(),
         }
 
+        self._active_options = options
+        self._imported_count = 0
+        self._import_errors = []
+        self._backed_up_formats = []
+        self._set_options_enabled(False)
         self.start_btn.setEnabled(False)
         self.close_btn.setText("Cancel")
         self.progress_bar.setValue(2)
@@ -319,10 +343,12 @@ class ConvertDialog(QDialog):
         self.progress_bar.setValue(pct)
         self.status_label.setText(message)
 
-    def _on_book_finished(self, book_id, temp_path, ext, task_id):
+    def _on_book_finished(self, book_id, temp_path, ext, task_id, target_lang):
         db = self.gui.current_db.new_api
+        title = f"Book {book_id}"
         try:
             orig_mi = db.get_metadata(book_id)
+            title = orig_mi.title or title
             if ext == "zip":
                 save_path, _ = QFileDialog.getSaveFileName(
                     self,
@@ -333,59 +359,85 @@ class ConvertDialog(QDialog):
                 if save_path:
                     with open(temp_path, "rb") as src, open(save_path, "wb") as dst:
                         dst.write(src.read())
+                    self._imported_count += 1
+                else:
+                    self._import_errors.append(f"{title}: Markdown ZIP save cancelled.")
                 return
 
-            import_mode = self.import_combo.currentData()
+            options = self._active_options or {}
+            import_mode = options.get("import_mode") or self.import_combo.currentData()
             if import_mode == "attach":
-                db.add_format(book_id, ext.upper(), temp_path, replace=True)
-                self.gui.library_view.model().refresh_ids([book_id])
+                backup_fmt = attach_format_with_backup(db, book_id, ext, temp_path)
+                if backup_fmt:
+                    self._backed_up_formats.append((title, backup_fmt))
+                current_row = self.gui.library_view.currentIndex().row()
+                self.gui.library_view.model().refresh_ids([book_id], current_row=current_row)
+                if hasattr(self.gui, "tags_view"):
+                    self.gui.tags_view.recount()
+                self._imported_count += 1
             else:
                 new_mi = Metadata(orig_mi.title, orig_mi.authors)
-                suffix = f" ({self.lang_combo.currentData()})" if self.translate_cb.isChecked() else " (PDF Craft)"
+                suffix = f" ({target_lang})" if target_lang else " (PDF Craft)"
                 new_mi.title = f"{orig_mi.title}{suffix}"
                 if orig_mi.tags:
                     new_mi.tags = list(orig_mi.tags) + ["PDF Craft"]
                 else:
                     new_mi.tags = ["PDF Craft"]
-                if self.translate_cb.isChecked() and self.lang_combo.currentData():
-                    new_mi.languages = [self.lang_combo.currentData()]
+                if target_lang:
+                    new_mi.languages = [target_lang]
                 new_id = db.create_book_entry(new_mi)
-                db.add_format(new_id, ext.upper(), temp_path, replace=True)
+                if not db.add_format(new_id, ext.upper(), temp_path, replace=True):
+                    raise RuntimeError(f"Failed to add {ext.upper()} format to new book {new_id}.")
                 cover = db.cover(book_id)
                 if cover:
                     db.set_cover({new_id: cover})
                 self.gui.library_view.model().books_added(1)
                 if hasattr(self.gui, "tags_view"):
                     self.gui.tags_view.recount()
+                self._imported_count += 1
+        except Exception as err:
+            self._import_errors.append(f"{title}: {err}")
         finally:
             try:
                 os.remove(temp_path)
             except OSError:
                 pass
 
-    def _on_all_done(self, success_count, errors):
+    def _on_all_done(self, _worker_success_count, errors):
+        self._set_options_enabled(True)
         self.start_btn.setEnabled(True)
         self.close_btn.setText("Close")
         self.worker = None
 
-        if errors and success_count == 0:
+        all_errors = list(errors) + list(self._import_errors)
+        imported_count = self._imported_count
+        backup_note = ""
+        if self._backed_up_formats:
+            fmts = sorted({fmt for _, fmt in self._backed_up_formats})
+            backup_note = (
+                "\n\nExisting formats were backed up as "
+                + ", ".join(fmts)
+                + " before attaching the converted files."
+            )
+
+        if all_errors and imported_count == 0:
             self.status_label.setText("Conversion failed.")
-            error_dialog(self, "PDF Craft Conversion Failed", "\n\n".join(errors), show=True)
-        elif errors:
-            self.status_label.setText(f"Completed {success_count} book(s) with {len(errors)} error(s).")
+            error_dialog(self, "PDF Craft Conversion Failed", "\n\n".join(all_errors), show=True)
+        elif all_errors:
+            self.status_label.setText(f"Completed {imported_count} book(s) with {len(all_errors)} error(s).")
             info_dialog(
                 self,
                 "PDF Craft Finished with Errors",
-                f"Converted {success_count} book(s).\n\nErrors:\n" + "\n".join(errors),
+                f"Converted {imported_count} book(s).{backup_note}\n\nErrors:\n" + "\n".join(all_errors),
                 show=True,
             )
         else:
             self.progress_bar.setValue(100)
-            self.status_label.setText(f"Successfully converted {success_count} book(s) and imported to Calibre.")
+            self.status_label.setText(f"Successfully converted {imported_count} book(s) and imported to Calibre.")
             info_dialog(
                 self,
                 "PDF Craft Complete",
-                f"Successfully converted {success_count} book(s) and added them to your Calibre library.",
+                f"Successfully converted {imported_count} book(s) and added them to your Calibre library.{backup_note}",
                 show=True,
             )
 

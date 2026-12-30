@@ -135,9 +135,11 @@ class TestClientFlow(unittest.TestCase):
         self.assertIn("__init__.py", names)
         self.assertIn("client.py", names)
         self.assertIn("config.py", names)
+        self.assertIn("library_import.py", names)
         self.assertIn("ui.py", names)
         self.assertIn("plugin-import-name-pdf_craft.txt", names)
         self.assertIn("images/icon.png", names)
+        self.assertEqual(client.USER_AGENT, f"PDFCraft-Calibre-Plugin/{build_zip.read_version()}")
 
 
 if __name__ == "__main__":

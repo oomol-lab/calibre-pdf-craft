@@ -93,6 +93,9 @@ class ConfigWidget(QWidget):
         self.new_book_cb = QCheckBox(
             "Import translated/converted output as a new book entry (keeps original book untouched)", self
         )
+        self.new_book_cb.setToolTip(
+            "When unchecked, output is attached to the selected book and any existing format is backed up as ORIGINAL_<FMT>."
+        )
         self.new_book_cb.setChecked(bool(prefs["import_as_new_book"]))
         form.addRow("", self.new_book_cb)
 
